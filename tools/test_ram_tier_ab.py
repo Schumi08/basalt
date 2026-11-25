@@ -11,10 +11,11 @@ from unittest import mock
 
 
 
-from tools.ram_tier_ab import (ADAPT, DEFER, absolutise_tree, arms_of, cmd_report, find_server, fold_need, fold_slice,
+from tools.ram_tier_ab import (ADAPT, DEFER, absolutise_tree, arms_of, budget_ceiling_mib, cmd_report,
+                                config_reserve_mib, find_server, fold_need, fold_slice,
                                 is_server, md5, measured, missing_paths, our_tree, reorder, schedule, pid_alive,
-                                require_file, restore, sizing, stop_server, swap_config, wait_for_ids, warm_ids_after,
-                                wait_ready)
+                                ram_room_mib, proc_rss_mib, released_by_stop_mib, require_file, restore, sizing,
+                                stop_server, swap_config, wait_for_ids, warm_ids_after, wait_ready)
 
 
 def line(swapped, deferred):
@@ -304,6 +305,50 @@ class ReportTable(unittest.TestCase):
         self.assertEqual(text.count("decode t/s (median)"), 2)   # B vs A and C vs A
         self.assertIn("B=C", text)
         self.assertIn("-5.0", text)                              # C's delta against A
+
+
+class Ceiling(unittest.TestCase):
+    """The loader refuses a budget above what the free RAM allows - it errors out rather than planning smaller - so
+    the study has to know the ceiling before it stops a server for an arm that can never load."""
+
+    def test_a_room_bound_live_copy_is_the_ceiling(self):
+        # 43380 MiB achieved with no budget in the config and experts left on SSD: the next start gets that same room
+        mib, whence = budget_ceiling_mib({"ram_mib": 43380, "spill_experts": 2395}, {})
+        self.assertEqual(mib, 43380 - 512)
+        self.assertIn("room-bound", whence)
+
+    def test_a_config_that_already_sets_a_budget_is_not_read_that_way(self):
+        mib, whence = budget_ceiling_mib({"ram_mib": 24576, "spill_experts": 2395},
+                                        {"engine": {"resident-budget-gib": 24}})
+        self.assertIn("estimated", whence)
+        self.assertGreaterEqual(mib, 0)
+
+    def test_a_copy_that_holds_every_expert_is_not_a_ceiling(self):
+        _, whence = budget_ceiling_mib({"ram_mib": 43380, "spill_experts": 0}, {})
+        self.assertIn("estimated", whence)
+
+    def test_it_reproduces_the_loaders_number(self):
+        # the run of 25 November: "--resident-budget-gib 44.0 too high: 51.5 GiB free, 8.0 GiB reserve, file cache and
+        # the driver's page tracking; max 42.3"
+        self.assertAlmostEqual(ram_room_mib(int(51.5 * 1024), 2048) / 1024, 42.3, delta=0.15)
+
+    def test_an_unpinned_copy_pays_no_page_tracking(self):
+        self.assertEqual(ram_room_mib(20_000, 2048, pinned=False), 20_000 - 2048 - 2048 - 4096)
+
+    def test_a_small_or_missing_reading_gives_no_room_rather_than_a_negative_one(self):
+        self.assertEqual(ram_room_mib(0, 2048), 0)
+        self.assertEqual(ram_room_mib(4000, 2048), 0)
+
+    @unittest.skipUnless(Path("/proc/self/status").is_file(), "needs /proc")
+    def test_a_processes_rss_is_read_and_a_missing_one_is_zero(self):
+        self.assertGreater(proc_rss_mib(os.getpid()), 0)
+        self.assertEqual(proc_rss_mib(2 ** 22), 0)
+        self.assertGreaterEqual(released_by_stop_mib(os.getpid()), 0)   # must not trip over its own process
+
+    def test_the_reserve_comes_from_the_config(self):
+        self.assertEqual(config_reserve_mib({"engine": {"ram-reserve-mib": 4096}}), 4096)
+        self.assertEqual(config_reserve_mib({}), 2048)
+        self.assertEqual(config_reserve_mib({"engine": {"ram-reserve-mib": 0}}), 2048)
 
 
 class FoldRoom(unittest.TestCase):

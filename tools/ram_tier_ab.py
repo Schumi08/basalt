@@ -277,6 +277,9 @@ def wait_ready(base, expect_mib, timeout=1800, settle=25, pid=None, log=None):
             tail = ""
             if log is not None and Path(log).is_file():
                 tail = "\n  " + "\n  ".join(Path(log).read_text(errors="replace").splitlines()[-4:])
+                if "resident-budget-gib" in tail and "too high" in tail:
+                    tail += ("\n  that arm's budget is above what the free RAM allows: make it `keep` (the engine "
+                             "plans the copy itself) or lower it")
             raise SystemExit(f"ram_tier_ab: the server (pid {pid}) exited while loading{tail}")
         try:
             m = get(base, "/metrics", timeout=15)
@@ -535,6 +538,87 @@ def cmd_pass(a):
     return 0 if p or a.dry_run else 1
 
 
+POST_PLAN_HOST_MIB = 2048          # kPostPlanHostBytes: what the engine allocates after the copy is sized
+FILE_CACHE_FLOOR_MIB = 4096        # kMinFileCacheBytes, the floor the file cache keeps while experts stay on SSD
+DEFAULT_RESERVE_MIB = 2048         # kDefaultRamReserveBytes
+
+
+def mem_available_mib():
+    """MemAvailable from /proc/meminfo, in MiB (0 when the OS gives no reading, as the engine treats it)."""
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) // 1024
+    except OSError:
+        pass
+    return 0
+
+
+def config_reserve_mib(cfg_raw, default=DEFAULT_RESERVE_MIB):
+    """The config's `ram-reserve-mib` (the guard the copy is sized beside), the default when unset."""
+    v = (cfg_raw.get("engine") or {}).get("ram-reserve-mib", default)
+    return int(v) if isinstance(v, (int, float)) and v > 0 else default
+
+
+def ram_room_mib(avail_mib, reserve_mib, pinned=True, file_cache_mib=FILE_CACHE_FLOOR_MIB):
+    """The largest `resident-budget-gib` the loader accepts now, as it computes it: the reserve, the late host
+    allowance and the file cache's floor come off, and a pinned copy pays the driver's page tracking on what is
+    left (ram_tier_room). It errors out on a budget above this rather than planning smaller, so a study offering one
+    stops the server for nothing - check it before stopping anything.
+
+    It is an estimate: free RAM moves between here and the load, and the loader's headroom also carries the driver's
+    tracking of the buffers already registered."""
+    headroom = reserve_mib + POST_PLAN_HOST_MIB + file_cache_mib
+    above = max(avail_mib - headroom, 0)
+    return above - (above // 37 if pinned else 0)
+
+
+def proc_rss_mib(pid):
+    """A process's own RAM in MiB - anonymous plus shared, not the file-backed mappings: the page cache is already
+    inside MemAvailable, so counting it again would invent memory. 0 for no such process."""
+    tot = 0
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith(("RssAnon:", "RssShmem:")):
+                tot += int(line.split()[1]) // 1024
+    except (OSError, ValueError):
+        return 0
+    return tot
+
+
+def budget_ceiling_mib(s, cfg_raw, server_pid=None):
+    """The largest `resident-budget-gib` the next start will accept, and how that was read.
+
+    The best reading is the running engine: with no budget in the config and experts left on the SSD, its copy is
+    bounded by the room, so the copy it achieved *is* the ceiling - free RAM read here would be the free RAM of a
+    machine still holding that copy, and adding the process back from /proc double-counts what the page cache
+    already counts. Failing that, free RAM plus what the stop hands back, less a GiB for the drift between here and
+    the load."""
+    eng = cfg_raw.get("engine") or {}
+    copy = int(s.get("ram_mib") or 0)
+    if not eng.get("resident-budget-gib") and copy > 0 and int(s.get("spill_experts") or 0) > 0:
+        return max(copy - 512, 0), "the running copy is room-bound, so that copy is the ceiling"
+    held = released_by_stop_mib(server_pid)
+    return max(ram_room_mib(mem_available_mib() + held, config_reserve_mib(cfg_raw)) - 1024, 0), \
+        f"estimated from free RAM plus the {held / 1024:.1f} GiB a stop hands back"
+
+
+def released_by_stop_mib(server_pid=None):
+    """The RAM a stop hands back: the engine process - its page-locked copy sits inside its anonymous RAM - plus the
+    Python server."""
+    tot = proc_rss_mib(server_pid) if server_pid else 0
+    for p in Path("/proc").iterdir():
+        if not p.name.isdigit() or (server_pid is not None and p.name == str(server_pid)):
+            continue
+        try:
+            if p.joinpath("comm").read_text().strip() != "basalt":
+                continue
+        except OSError:
+            continue
+        tot += proc_rss_mib(int(p.name))
+    return tot
+
+
 def arms_of(spec, keep_word="keep"):
     """The arms of the study as (label, resident-budget-gib or None): `keep,24,16` is the config as it stands, then
     24 GiB, then 16. `as-is` and `own` read as `keep`; a label is None when the word was not a number."""
@@ -602,13 +686,23 @@ def cmd_study(a):
                          f"and each of the {a.folds} folds has {room}; lower --reads or --folds")
 
     base_dir = cfg.parent
-    bad = missing_paths(json.loads(cfg.read_text()), base_dir)
+    cfg_raw = json.loads(cfg.read_text())
+    bad = missing_paths(cfg_raw, base_dir)
     if bad:
         raise SystemExit("ram_tier_ab: the config names files that do not exist, so a server on it could not load: "
                          + "; ".join(bad))
+    # the loader refuses a budget above what the free RAM allows (an error, not a smaller plan), so an arm that asks
+    # for too much would be found out only after the server had been stopped for it
+    room_mib, whence = budget_ceiling_mib(sizing(get(base, "/metrics", timeout=15)), cfg_raw, pid)
+    over = [f"{lab}={gib} GiB" for lab, gib in arms if gib is not None and gib * 1024 > room_mib]
+    if over:
+        raise SystemExit("ram_tier_ab: " + ", ".join(over) + f" - the loader refuses a budget above the "
+                         f"~{room_mib / 1024:.1f} GiB it will accept ({whence}). Make that arm `keep` (the engine "
+                         "plans the copy itself) or lower it: nothing was stopped.")
+    say(f"budgets up to ~{room_mib / 1024:.1f} GiB are accepted ({whence})")
     derived, expect_of = {}, {}
     for label, gib in arms:
-        raw = json.loads(cfg.read_text())
+        raw = json.loads(json.dumps(cfg_raw))
         if gib is not None:
             raw.setdefault("engine", {})["resident-budget-gib"] = gib
             expect_of[label] = gib * 1024
@@ -860,7 +954,9 @@ def main() -> int:
     p.add_argument("--budget-gib", type=int, default=30)
     p.add_argument("--budgets", default="",
                    help="arms as a comma list of resident-budget-gib, with `keep` for the config as it stands "
-                        "(default keep,<budget-gib>): keep,24,16 measures the config, 24 GiB and 16 GiB as A, B, C")
+                        "(default keep,<budget-gib>): keep,24,16 measures the config, 24 GiB and 16 GiB as A, B, C. "
+                        "A number above what the free RAM allows is refused by the loader, so the top arm is best "
+                        "written `keep`")
     p.add_argument("--reads", default="16000,8000,2000,2000")
     p.add_argument("--gens", default="300,400,500,500")
     p.add_argument("--folds", type=int, choices=range(1, 5), default=2, metavar="1-4",
