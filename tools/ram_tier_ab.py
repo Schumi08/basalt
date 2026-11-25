@@ -619,6 +619,20 @@ def released_by_stop_mib(server_pid=None):
     return tot
 
 
+def precheck_arms(base, cfg_raw, arms, server_pid=None):
+    """Refuse an arm whose RAM budget the loader would refuse, while the server still runs.
+
+    A budget above the room is a fatal start error rather than a smaller plan, so an arm that asks for too much
+    would otherwise be found out after the server had been stopped for it."""
+    room_mib, whence = budget_ceiling_mib(sizing(get(base, "/metrics", timeout=15)), cfg_raw, server_pid)
+    over = [f"{lab}={gib} GiB" for lab, gib in arms if gib is not None and gib * 1024 > room_mib]
+    if over:
+        raise SystemExit("ram_tier_ab: " + ", ".join(over) + " - the loader refuses a budget above the "
+                         f"~{room_mib / 1024:.1f} GiB it will accept ({whence}). Make that arm `keep` (the engine "
+                         "plans the copy itself) or lower it: nothing was stopped.")
+    return room_mib, whence
+
+
 def arms_of(spec, keep_word="keep"):
     """The arms of the study as (label, resident-budget-gib or None): `keep,24,16` is the config as it stands, then
     24 GiB, then 16. `as-is` and `own` read as `keep`; a label is None when the word was not a number."""
@@ -691,14 +705,7 @@ def cmd_study(a):
     if bad:
         raise SystemExit("ram_tier_ab: the config names files that do not exist, so a server on it could not load: "
                          + "; ".join(bad))
-    # the loader refuses a budget above what the free RAM allows (an error, not a smaller plan), so an arm that asks
-    # for too much would be found out only after the server had been stopped for it
-    room_mib, whence = budget_ceiling_mib(sizing(get(base, "/metrics", timeout=15)), cfg_raw, pid)
-    over = [f"{lab}={gib} GiB" for lab, gib in arms if gib is not None and gib * 1024 > room_mib]
-    if over:
-        raise SystemExit("ram_tier_ab: " + ", ".join(over) + f" - the loader refuses a budget above the "
-                         f"~{room_mib / 1024:.1f} GiB it will accept ({whence}). Make that arm `keep` (the engine "
-                         "plans the copy itself) or lower it: nothing was stopped.")
+    room_mib, whence = precheck_arms(a.base, cfg_raw, arms, pid)
     say(f"budgets up to ~{room_mib / 1024:.1f} GiB are accepted ({whence})")
     derived, expect_of = {}, {}
     for label, gib in arms:
@@ -712,6 +719,12 @@ def cmd_study(a):
         derived[label] = p
         say(f"{p.name}: budget {'as-is' if gib is None else str(gib) + ' GiB'}, model "
             f"{[m.get('model') for m in json.loads(p.read_text()).get('models', [])]}")
+
+    if a.dry_run:
+        steps_now = schedule([lab for lab, _ in arms], a.folds)[:a.steps]
+        say(f"schedule would be: {', '.join(f'{l}(fold {f})' for l, f in steps_now)} ({len(steps_now)} passes)")
+        say("--dry-run: every check ran and the derived configs are written; the server was not touched")
+        return 0
 
     (out / "launch.json").write_text(json.dumps(dict(argv=argv, cwd=str(cwd), config=str(cfg))))
     say("if this study is ever killed mid-run: python3 tools/ram_tier_ab.py restore  (brings the server back as it was)")
@@ -965,6 +978,9 @@ def main() -> int:
                    help="run only the first N passes of the schedule (default: all of it)")
     p.add_argument("--countdown", type=int, default=25)
     p.add_argument("--load-timeout", type=int, default=1800)
+    p.add_argument("--dry-run", action="store_true",
+                   help="run every check (config, paths, fold room, RAM budgets) and write the derived configs, "
+                        "then stop without touching the server")
     p.set_defaults(fn=cmd_study)
     p = sub.add_parser("restore", help="bring the server back after a study was killed or interrupted")
     p.add_argument("--load-timeout", type=int, default=1800)

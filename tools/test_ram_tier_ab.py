@@ -14,7 +14,8 @@ from unittest import mock
 from tools.ram_tier_ab import (ADAPT, DEFER, absolutise_tree, arms_of, budget_ceiling_mib, cmd_report,
                                 config_reserve_mib, find_server, fold_need, fold_slice,
                                 is_server, md5, measured, missing_paths, our_tree, reorder, schedule, pid_alive,
-                                ram_room_mib, proc_rss_mib, released_by_stop_mib, require_file, restore, sizing,
+                                precheck_arms, ram_room_mib, proc_rss_mib, released_by_stop_mib, require_file, restore,
+                                sizing,
                                 stop_server, swap_config, wait_for_ids, warm_ids_after, wait_ready)
 
 
@@ -305,6 +306,26 @@ class ReportTable(unittest.TestCase):
         self.assertEqual(text.count("decode t/s (median)"), 2)   # B vs A and C vs A
         self.assertIn("B=C", text)
         self.assertIn("-5.0", text)                              # C's delta against A
+
+
+class Precheck(unittest.TestCase):
+    """A budget the loader would refuse has to be refused before a server is stopped. This is also the path that
+    died of an undefined name on 25 November, five lines in - so it has to be run, not just read."""
+
+    LIVE = {"engine": {"ram_experts_mib": 43380, "spill": {"experts": 2395}, "expert_slots": 3796}, "totals": {}}
+
+    def test_an_arm_above_the_room_is_refused_with_the_reason(self):
+        with mock.patch("tools.ram_tier_ab.get", lambda base, path, timeout=10: self.LIVE):
+            with self.assertRaises(SystemExit) as cm:
+                precheck_arms("http://x", {}, [("A", None), ("B", 44)], 1234)
+        self.assertIn("B=44 GiB", str(cm.exception))
+        self.assertIn("keep", str(cm.exception))
+
+    def test_arms_within_the_room_pass_and_the_ceiling_comes_back(self):
+        with mock.patch("tools.ram_tier_ab.get", lambda base, path, timeout=10: self.LIVE):
+            mib, whence = precheck_arms("http://x", {}, [("A", None), ("B", 24), ("C", 16)], 1234)
+        self.assertEqual(mib, 43380 - 512)
+        self.assertIn("room-bound", whence)
 
 
 class Ceiling(unittest.TestCase):
